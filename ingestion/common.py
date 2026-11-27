@@ -6,6 +6,7 @@ Utilitaires partagés par les scripts d'ingestion :
 """
 import os
 import urllib.request
+from datetime import date
 
 import duckdb
 import pandas as pd
@@ -14,6 +15,9 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRONZE_DIR = os.path.join(BASE_DIR, "bronze")
 DB_PATH = os.path.join(BASE_DIR, "warehouse.duckdb")
 RAW_BASE = "https://raw.githubusercontent.com/kevinl75/tp-polytech-dataset/main"
+
+# Date de référence du snapshot init/ : l'état de la source la veille du 1er septembre.
+INIT_DATE = date(2025, 8, 31)
 
 
 def fetch_csv(subdir: str, filename: str) -> pd.DataFrame:

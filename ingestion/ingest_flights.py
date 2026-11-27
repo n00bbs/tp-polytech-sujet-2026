@@ -1,11 +1,22 @@
 """
-À compléter : ingestion de l'entité `flights`, découpée en 3 fonctions bronze/silver/gold
-(même structure que `ingest_airports.py`, à utiliser comme modèle).
+Ingestion de l'entité `flights`, découpée en 3 fonctions bronze/silver/gold (même structure que
+`ingest_airports.py`).
+
+Observation de la source : chaque fichier journalier est un extrait COMPLET du catalogue de vols
+(ajouts, modifications d'horaire/avion/date et suppressions fréquents). C'est un référentiel qui
+évolue, donc une dimension :
+  - silver_flights : état courant, chargé en UPSERT sur flight_id, avec désactivation (is_active /
+    deleted_date) des vols qui disparaissent du fichier — jamais de suppression physique, des
+    réservations peuvent déjà les référencer.
 """
 from datetime import date
 
-from common import fetch_csv
+from common import INIT_DATE, fetch_csv, get_connection
 
+FLIGHT_COLS = [
+    "flight_number", "airline", "origin_airport_id", "destination_airport_id",
+    "flight_date", "departure_time", "arrival_time", "aircraft_type",
+]
 
 def _snapshot_file(day: date = None, init: bool = False):
     if init:
@@ -21,14 +32,77 @@ def ingest_bronze(day: date = None, init: bool = False):
 
 
 def create_silver_table(con):
-    # TODO : créer silver_flights (colonnes du CSV source + is_active + deleted_date
-    # + insert_timestamp/update_timestamp, cf. ingest_airports.py).
-    raise NotImplementedError
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS silver_flights (
+            flight_id VARCHAR PRIMARY KEY,
+            flight_number VARCHAR,
+            airline VARCHAR,
+            origin_airport_id VARCHAR,
+            destination_airport_id VARCHAR,
+            flight_date DATE,
+            departure_time TIME,
+            arrival_time TIME,
+            aircraft_type VARCHAR,
+            is_active BOOLEAN,
+            deleted_date DATE,
+            insert_timestamp TIMESTAMP,
+            update_timestamp TIMESTAMP
+        )
+    """)
 
 
 def ingest_silver(day: date = None, init: bool = False):
-    # TODO : chargement de la données dans silver_flights par flight_id 
-    raise NotImplementedError
+    """Relit le snapshot depuis bronze/ et l'upsert dans silver_flights."""
+    subdir, filename = _snapshot_file(day, init)
+    df = fetch_csv(subdir, filename)
+    snapshot_date = INIT_DATE if init else day
+
+    con = get_connection()
+    create_silver_table(con)
+    con.register("raw_snapshot", df)
+    # Typage explicite (le CSV est lu en texte) + nettoyage des espaces parasites.
+    con.execute("""
+        CREATE OR REPLACE TEMP VIEW snapshot AS
+        SELECT
+            trim(flight_id) AS flight_id,
+            trim(flight_number) AS flight_number,
+            trim(airline) AS airline,
+            trim(origin_airport_id) AS origin_airport_id,
+            trim(destination_airport_id) AS destination_airport_id,
+            CAST(flight_date AS DATE) AS flight_date,
+            CAST(departure_time AS TIME) AS departure_time,
+            CAST(arrival_time AS TIME) AS arrival_time,
+            trim(aircraft_type) AS aircraft_type
+        FROM raw_snapshot
+    """)
+
+    # Upsert (même logique que silver_airports) : update_timestamp n'est rafraîchi que si une
+    # valeur change réellement, ou si un vol désactivé réapparaît.
+    update_cols = FLIGHT_COLS + ["is_active"]
+    set_clause = ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+    set_clause += ", deleted_date = NULL, update_timestamp = now()"
+    changed = " OR ".join(f"silver_flights.{c} IS DISTINCT FROM excluded.{c}" for c in update_cols)
+    con.execute(f"""
+        INSERT INTO silver_flights (
+            flight_id, {", ".join(update_cols)}, deleted_date, insert_timestamp, update_timestamp
+        )
+        SELECT flight_id, {", ".join(FLIGHT_COLS)}, true, NULL, now(), now()
+        FROM snapshot
+        ON CONFLICT (flight_id) DO UPDATE SET {set_clause} WHERE {changed}
+    """)
+
+    # Vols disparus du snapshot : désactivés, jamais supprimés.
+    con.execute(
+        """
+        UPDATE silver_flights SET is_active = false, deleted_date = ?, update_timestamp = now()
+        WHERE is_active = true AND flight_id NOT IN (SELECT flight_id FROM snapshot)
+        """,
+        [snapshot_date],
+    )
+
+    con.execute("DROP VIEW snapshot")
+    con.unregister("raw_snapshot")
+    con.close()
 
 
 def ingest_gold():
