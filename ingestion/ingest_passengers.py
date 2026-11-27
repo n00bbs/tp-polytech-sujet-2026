@@ -18,6 +18,23 @@ PASSENGER_COLS = [
     "birth_date", "signup_date", "source_system",
 ]
 
+# Tranches d'âge calculées en gold. L'âge est calculé à la date de référence du modèle, i.e. la
+# date du dernier snapshot chargé (approchée par la dernière date d'inscription, de nouveaux
+# passagers arrivant chaque jour) : le gold est ainsi reproductible, il ne dépend pas du jour où
+# on relance le pipeline.
+AGE_BAND_SQL = """
+    CASE
+        WHEN age < 18 THEN '0-17'
+        WHEN age < 25 THEN '18-24'
+        WHEN age < 35 THEN '25-34'
+        WHEN age < 45 THEN '35-44'
+        WHEN age < 55 THEN '45-54'
+        WHEN age < 65 THEN '55-64'
+        ELSE '65+'
+    END
+"""
+
+
 def _snapshot_files(day: date = None, init: bool = False):
     if init:
         return [
@@ -134,8 +151,20 @@ def ingest_silver(day: date = None, init: bool = False):
 
 
 def ingest_gold():
-    # TODO : reconstruire la/les table(s) de gold avec les données passengers à partir de silver_passengers
-    raise NotImplementedError
+    """Reconstruit dim_passenger (état courant + âge et tranche d'âge) depuis silver_passengers."""
+    con = get_connection()
+    ref_date = "(SELECT max(signup_date) FROM silver_passengers)"
+    age_sql = f"CAST(date_part('year', age({ref_date}, birth_date)) AS INTEGER)"
+    con.execute(f"""
+        CREATE OR REPLACE TABLE dim_passenger AS
+        SELECT
+            passenger_id, first_name, last_name, gender, nationality, email,
+            birth_date, signup_date, source_system,
+            age, {AGE_BAND_SQL} AS age_band,
+            is_active, deleted_date, insert_timestamp, update_timestamp
+        FROM (SELECT *, {age_sql} AS age FROM silver_passengers)
+    """)
+    con.close()
 
 
 def init():

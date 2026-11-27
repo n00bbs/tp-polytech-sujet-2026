@@ -8,6 +8,12 @@ réservation est un évènement immuable : c'est la table de fait. Chargement en
 rendu idempotent par la clé primaire (ON CONFLICT DO NOTHING) : rejouer un jour n'ajoute rien.
 Pas de désactivation : une réservation absente du fichier du jour n'est pas "supprimée", elle
 appartient simplement à un autre jour.
+
+ingest_gold construit aussi, en fin de chaîne, les tables gold transverses :
+  - dim_date : calendrier couvrant réservations et vols ;
+  - agg_daily_revenue_airline : CA agrégé par jour de réservation et par compagnie.
+Elles vivent ici car les réservations sont la dernière entité traitée par run_month.py : au moment
+où ce gold tourne, dim_flight (dont on a besoin pour la compagnie) est déjà à jour pour le jour.
 """
 from datetime import date
 
@@ -98,8 +104,70 @@ def ingest_silver(day: date = None, init: bool = False):
 
 
 def ingest_gold():
-    # TODO : reconstruire la/les table(s) de gold avec les données booking à partir de silver_bookings. 
-    raise NotImplementedError
+    """Reconstruit fact_booking, dim_date et agg_daily_revenue_airline depuis le silver/gold."""
+    con = get_connection()
+
+    # fact_booking : grain = une réservation. Clés vers les dimensions (passenger_id, flight_id,
+    # airport_id, currency, booking_date -> dim_date) + mesures (amount, amount_eur).
+    con.execute("""
+        CREATE OR REPLACE TABLE fact_booking AS
+        SELECT
+            b.booking_id,
+            b.passenger_id,
+            b.flight_id,
+            b.airport_id,
+            b.booking_date,
+            b.seat_class,
+            b.booking_channel,
+            b.currency,
+            b.amount,
+            CAST(round(b.amount * c.rate_to_eur, 2) AS DECIMAL(12, 2)) AS amount_eur,
+            b.insert_timestamp,
+            b.update_timestamp
+        FROM silver_bookings b
+        LEFT JOIN dim_currency c ON c.currency = b.currency
+    """)
+
+    # dim_date : calendrier de la première réservation au dernier vol programmé.
+    con.execute("""
+        CREATE OR REPLACE TABLE dim_date AS
+        WITH bounds AS (
+            SELECT
+                least((SELECT min(booking_date) FROM fact_booking),
+                      (SELECT min(flight_date) FROM dim_flight)) AS d_min,
+                greatest((SELECT max(booking_date) FROM fact_booking),
+                         (SELECT max(flight_date) FROM dim_flight)) AS d_max
+        )
+        SELECT
+            CAST(d AS DATE) AS date_day,
+            year(d) AS year,
+            month(d) AS month,
+            strftime(d, '%Y-%m') AS year_month,
+            day(d) AS day_of_month,
+            isodow(d) AS day_of_week,
+            strftime(d, '%A') AS day_name,
+            isodow(d) >= 6 AS is_weekend,
+            now() AS insert_timestamp,
+            now() AS update_timestamp
+        FROM bounds, range(d_min, d_max + INTERVAL 1 DAY, INTERVAL 1 DAY) t(d)
+    """)
+
+    # Agrégat gold : CA par jour de réservation et par compagnie (en EUR, devise pivot).
+    con.execute("""
+        CREATE OR REPLACE TABLE agg_daily_revenue_airline AS
+        SELECT
+            f.booking_date,
+            fl.airline,
+            count(*) AS nb_bookings,
+            sum(f.amount_eur) AS revenue_eur,
+            round(avg(f.amount_eur), 2) AS avg_basket_eur,
+            min(f.insert_timestamp) AS insert_timestamp,
+            max(f.update_timestamp) AS update_timestamp
+        FROM fact_booking f
+        JOIN dim_flight fl ON fl.flight_id = f.flight_id
+        GROUP BY f.booking_date, fl.airline
+    """)
+    con.close()
 
 
 def init():

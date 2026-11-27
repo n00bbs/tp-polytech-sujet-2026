@@ -18,6 +18,16 @@ FLIGHT_COLS = [
     "flight_date", "departure_time", "arrival_time", "aircraft_type",
 ]
 
+# Durée de vol en minutes, à partir des heures locales de départ/d'arrivée. Une arrivée
+# antérieure (ou égale) au départ signifie une arrivée le lendemain : on ajoute 24 h.
+DURATION_SQL = """
+    CASE
+        WHEN arrival_time > departure_time THEN date_diff('minute', departure_time, arrival_time)
+        ELSE date_diff('minute', departure_time, arrival_time) + 24 * 60
+    END
+"""
+
+
 def _snapshot_file(day: date = None, init: bool = False):
     if init:
         return "init", "flights.csv"
@@ -106,8 +116,18 @@ def ingest_silver(day: date = None, init: bool = False):
 
 
 def ingest_gold():
-    # TODO : reconstruire la/les table(s) de gold avec les données flights à partir de silver_flights
-    raise NotImplementedError
+    """Reconstruit dim_flight (état courant + durée de vol) depuis silver_flights."""
+    con = get_connection()
+    con.execute(f"""
+        CREATE OR REPLACE TABLE dim_flight AS
+        SELECT
+            flight_id, flight_number, airline, origin_airport_id, destination_airport_id,
+            flight_date, departure_time, arrival_time, aircraft_type,
+            {DURATION_SQL} AS duration_minutes,
+            is_active, deleted_date, insert_timestamp, update_timestamp
+        FROM silver_flights
+    """)
+    con.close()
 
 
 def init():
