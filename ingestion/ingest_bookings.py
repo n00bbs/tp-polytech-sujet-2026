@@ -17,7 +17,7 @@ où ce gold tourne, dim_flight (dont on a besoin pour la compagnie) est déjà �
 """
 from datetime import date
 
-from common import fetch_csv, get_connection
+from common import INIT_DATE, fetch_csv, get_connection
 
 
 def _snapshot_file(day: date = None, init: bool = False):
@@ -109,14 +109,24 @@ def ingest_gold():
 
     # fact_booking : grain = une réservation. Clés vers les dimensions (passenger_id, flight_id,
     # airport_id, currency, booking_date -> dim_date) + mesures (amount, amount_eur).
-    con.execute("""
+    # Bonus SCD2 : flight_version_id / passenger_version_id pointent vers la version de la
+    # dimension en vigueur le jour de la réservation (ASOF JOIN). Les réservations d'août sont
+    # antérieures au premier snapshot connu (init = 2025-08-31) : on les rattache à cette
+    # première version, faute d'historique plus ancien.
+    con.execute(f"""
         CREATE OR REPLACE TABLE fact_booking AS
+        WITH b AS (
+            SELECT *, greatest(booking_date, DATE '{INIT_DATE.isoformat()}') AS version_ref_date
+            FROM silver_bookings
+        )
         SELECT
             b.booking_id,
             b.passenger_id,
             b.flight_id,
             b.airport_id,
             b.booking_date,
+            fh.version_id AS flight_version_id,
+            ph.version_id AS passenger_version_id,
             b.seat_class,
             b.booking_channel,
             b.currency,
@@ -124,8 +134,12 @@ def ingest_gold():
             CAST(round(b.amount * c.rate_to_eur, 2) AS DECIMAL(12, 2)) AS amount_eur,
             b.insert_timestamp,
             b.update_timestamp
-        FROM silver_bookings b
+        FROM b
         LEFT JOIN dim_currency c ON c.currency = b.currency
+        ASOF LEFT JOIN silver_flights_history fh
+            ON fh.flight_id = b.flight_id AND b.version_ref_date >= fh.valid_from
+        ASOF LEFT JOIN silver_passengers_history ph
+            ON ph.passenger_id = b.passenger_id AND b.version_ref_date >= ph.valid_from
     """)
 
     # dim_date : calendrier de la première réservation au dernier vol programmé.

@@ -7,11 +7,13 @@ Observation de la source : chaque fichier journalier est un extrait COMPLET du c
 évolue, donc une dimension :
   - silver_flights : état courant, chargé en UPSERT sur flight_id, avec désactivation (is_active /
     deleted_date) des vols qui disparaissent du fichier — jamais de suppression physique, des
-    réservations peuvent déjà les référencer.
+    réservations peuvent déjà les référencer ;
+  - silver_flights_history (bonus SCD2) : une ligne par version d'un vol, avec sa période de
+    validité, pour savoir par ex. quel avion/horaire était affecté à un vol à une date donnée.
 """
 from datetime import date
 
-from common import INIT_DATE, fetch_csv, get_connection
+from common import INIT_DATE, apply_scd2, fetch_csv, get_connection
 
 FLIGHT_COLS = [
     "flight_number", "airline", "origin_airport_id", "destination_airport_id",
@@ -59,10 +61,30 @@ def create_silver_table(con):
             update_timestamp TIMESTAMP
         )
     """)
+    # Bonus SCD2 : version_id = flight_id@valid_from (clé technique d'une version).
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS silver_flights_history (
+            version_id VARCHAR PRIMARY KEY,
+            flight_id VARCHAR,
+            flight_number VARCHAR,
+            airline VARCHAR,
+            origin_airport_id VARCHAR,
+            destination_airport_id VARCHAR,
+            flight_date DATE,
+            departure_time TIME,
+            arrival_time TIME,
+            aircraft_type VARCHAR,
+            valid_from DATE,
+            valid_to DATE,
+            is_current BOOLEAN,
+            insert_timestamp TIMESTAMP,
+            update_timestamp TIMESTAMP
+        )
+    """)
 
 
 def ingest_silver(day: date = None, init: bool = False):
-    """Relit le snapshot depuis bronze/ et l'upsert dans silver_flights."""
+    """Relit le snapshot depuis bronze/, l'upsert dans silver_flights et l'historise (SCD2)."""
     subdir, filename = _snapshot_file(day, init)
     df = fetch_csv(subdir, filename)
     snapshot_date = INIT_DATE if init else day
@@ -110,13 +132,15 @@ def ingest_silver(day: date = None, init: bool = False):
         [snapshot_date],
     )
 
+    apply_scd2(con, "silver_flights_history", "flight_id", FLIGHT_COLS, "snapshot", snapshot_date)
+
     con.execute("DROP VIEW snapshot")
     con.unregister("raw_snapshot")
     con.close()
 
 
 def ingest_gold():
-    """Reconstruit dim_flight (état courant + durée de vol) depuis silver_flights."""
+    """Reconstruit dim_flight (état courant) et dim_flight_history (SCD2) depuis le silver."""
     con = get_connection()
     con.execute(f"""
         CREATE OR REPLACE TABLE dim_flight AS
@@ -126,6 +150,15 @@ def ingest_gold():
             {DURATION_SQL} AS duration_minutes,
             is_active, deleted_date, insert_timestamp, update_timestamp
         FROM silver_flights
+    """)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE dim_flight_history AS
+        SELECT
+            version_id, flight_id, flight_number, airline, origin_airport_id,
+            destination_airport_id, flight_date, departure_time, arrival_time, aircraft_type,
+            {DURATION_SQL} AS duration_minutes,
+            valid_from, valid_to, is_current, insert_timestamp, update_timestamp
+        FROM silver_flights_history
     """)
     con.close()
 

@@ -7,11 +7,12 @@ des schémas différents (noms de colonnes, genre Male/Female vs Homme/Femme, da
 JJ/MM/AAAA). Les passenger_id sont uniques sur les deux fichiers (séquence globale). Les
 passagers sont un référentiel qui évolue (ajouts, corrections, suppressions rares) : dimension.
   - silver_passengers : schéma unique (EN + FR consolidés), UPSERT sur passenger_id, désactivation
-    des passagers qui disparaissent des deux fichiers.
+    des passagers qui disparaissent des deux fichiers ;
+  - silver_passengers_history (bonus SCD2) : une ligne par version d'un passager.
 """
 from datetime import date
 
-from common import INIT_DATE, fetch_csv, get_connection
+from common import INIT_DATE, apply_scd2, fetch_csv, get_connection
 
 PASSENGER_COLS = [
     "first_name", "last_name", "gender", "nationality", "email",
@@ -19,9 +20,8 @@ PASSENGER_COLS = [
 ]
 
 # Tranches d'âge calculées en gold. L'âge est calculé à la date de référence du modèle, i.e. la
-# date du dernier snapshot chargé (approchée par la dernière date d'inscription, de nouveaux
-# passagers arrivant chaque jour) : le gold est ainsi reproductible, il ne dépend pas du jour où
-# on relance le pipeline.
+# date du dernier snapshot chargé (max(valid_from) de l'historique) : le gold est ainsi
+# reproductible, il ne dépend pas du jour où on relance le pipeline.
 AGE_BAND_SQL = """
     CASE
         WHEN age < 18 THEN '0-17'
@@ -73,10 +73,29 @@ def create_silver_table(con):
             update_timestamp TIMESTAMP
         )
     """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS silver_passengers_history (
+            version_id VARCHAR PRIMARY KEY,
+            passenger_id VARCHAR,
+            first_name VARCHAR,
+            last_name VARCHAR,
+            gender VARCHAR,
+            nationality VARCHAR,
+            email VARCHAR,
+            birth_date DATE,
+            signup_date DATE,
+            source_system VARCHAR,
+            valid_from DATE,
+            valid_to DATE,
+            is_current BOOLEAN,
+            insert_timestamp TIMESTAMP,
+            update_timestamp TIMESTAMP
+        )
+    """)
 
 
 def ingest_silver(day: date = None, init: bool = False):
-    """Consolide EN + FR en un schéma unique et l'upsert dans silver_passengers."""
+    """Consolide EN + FR en un schéma unique, upsert dans silver_passengers et historise (SCD2)."""
     (en_dir, en_file), (fr_dir, fr_file) = _snapshot_files(day, init)
     df_en = fetch_csv(en_dir, en_file)
     df_fr = fetch_csv(fr_dir, fr_file)
@@ -144,6 +163,10 @@ def ingest_silver(day: date = None, init: bool = False):
         [snapshot_date],
     )
 
+    apply_scd2(
+        con, "silver_passengers_history", "passenger_id", PASSENGER_COLS, "snapshot", snapshot_date
+    )
+
     con.execute("DROP VIEW snapshot")
     con.unregister("raw_en")
     con.unregister("raw_fr")
@@ -151,9 +174,9 @@ def ingest_silver(day: date = None, init: bool = False):
 
 
 def ingest_gold():
-    """Reconstruit dim_passenger (état courant + âge et tranche d'âge) depuis silver_passengers."""
+    """Reconstruit dim_passenger (état courant + tranche d'âge) et dim_passenger_history (SCD2)."""
     con = get_connection()
-    ref_date = "(SELECT max(signup_date) FROM silver_passengers)"
+    ref_date = "(SELECT max(valid_from) FROM silver_passengers_history)"
     age_sql = f"CAST(date_part('year', age({ref_date}, birth_date)) AS INTEGER)"
     con.execute(f"""
         CREATE OR REPLACE TABLE dim_passenger AS
@@ -163,6 +186,10 @@ def ingest_gold():
             age, {AGE_BAND_SQL} AS age_band,
             is_active, deleted_date, insert_timestamp, update_timestamp
         FROM (SELECT *, {age_sql} AS age FROM silver_passengers)
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE dim_passenger_history AS
+        SELECT * FROM silver_passengers_history
     """)
     con.close()
 
