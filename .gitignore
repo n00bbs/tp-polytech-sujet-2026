@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 bronze/
 warehouse.duckdb
+dagster_home/*
+!dagster_home/dagster.yaml

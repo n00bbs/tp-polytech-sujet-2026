@@ -1,0 +1,11 @@
+# Instance Dagster locale du TP (DAGSTER_HOME pointe sur ce dossier).
+# DuckDB n'accepte qu'un écrivain à la fois sur warehouse.duckdb : un seul run à la fois.
+run_queue:
+  max_concurrent_runs: 1
+
+telemetry:
+  enabled: false
+
+# Laisse plus de temps au serveur de code pour démarrer (machines lentes, sortie de veille).
+code_servers:
+  local_startup_timeout: 360

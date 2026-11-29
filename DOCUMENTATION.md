@@ -16,6 +16,17 @@ python run_month.py            # init puis les 30 jours de septembre
 
 `bronze/` et `warehouse.duckdb` sont recréés par ce script à partir d'un clone propre.
 
+Avec Dagster (bonus, voir la section 4), à la place de `run_month.py` :
+
+```bash
+cd ingestion
+$env:DAGSTER_HOME = (Resolve-Path ..\dagster_home).Path    # export DAGSTER_HOME=$(pwd)/../dagster_home
+dagster dev -f definitions.py
+```
+
+Puis, dans l'interface (http://localhost:3000) : **Jobs**, `daily_pipeline`, onglet
+**Partitions**, **Materialize…**, **All**, **Launch backfill**.
+
 Versions : `duckdb==1.1.3` et `pandas<3`. Sur une de nos machines, Windows bloquait la DLL de
 duckdb 2.x, et duckdb 1.1.3 ne reconnaît pas le type `str` introduit par pandas 3.
 
@@ -256,7 +267,43 @@ courant.
 Nous l'avons vérifié en relançant `run_month.py` une seconde fois sur l'entrepôt déjà rempli : les
 tables silver et gold sont identiques au premier passage, colonnes techniques mises à part.
 
-## 4. Limites connues
+## 4. Bonus : orchestration avec Dagster
+
+`ingestion/definitions.py` enveloppe chaque fonction d'ingestion dans un asset Dagster, sans
+modifier les scripts : une fonction correspond à un asset.
+
+| Couche | Assets | Fonction appelée |
+|---|---|---|
+| Référentiel | `dim_currency` | exécution de `sql/init/dim_currency.sql` |
+| Bronze | `bronze_airports`, `bronze_flights`, `bronze_passengers`, `bronze_bookings` | `ingest_bronze` |
+| Silver | `silver_airports`, `silver_flights`, `silver_passengers`, `silver_bookings` | `ingest_silver` |
+| Gold | `dim_airport`, `dim_flight`, `dim_passenger`, `fact_booking` | `ingest_gold` |
+
+**Partitions quotidiennes.** Tous les assets partagent une partition par jour, du 31/08/2025 au
+30/09/2025. La partition du 31/08 correspond au snapshot `init/` (`INIT_DATE`), les 30 autres aux
+fichiers journaliers. La date de la partition est passée à `ingest_bronze` et `ingest_silver`.
+
+**Dépendances.** Elles reprennent l'ordre de `run_month.py`, mais au niveau de chaque asset plutôt
+que de chaque couche :
+
+- chaque asset silver dépend de son bronze ;
+- `silver_bookings` dépend des trois dimensions silver et de `dim_currency` du même jour, pour que
+  ses contrôles de cohérence portent sur le bon état ;
+- `fact_booking` dépend de `dim_flight` et `dim_passenger` (compagnie de l'agrégat, versions SCD2) ;
+- `silver_airports`, `silver_flights` et `silver_passengers` dépendent **de leur propre partition de
+  la veille**. Ces entités arrivent en extraits complets et l'historique SCD2 se construit jour après
+  jour : traiter le 15 avant le 14 donnerait un état faux. Grâce à cette dépendance, un backfill
+  traite les jours dans l'ordre.
+
+**Accès concurrent à DuckDB.** `warehouse.duckdb` n'accepte qu'un seul processus écrivain. Les
+étapes d'un run s'exécutent donc dans un seul processus (`in_process_executor`), et
+`dagster_home/dagster.yaml` limite l'instance à un run à la fois (`max_concurrent_runs: 1`).
+
+**Backfill.** Le backfill des 31 partitions depuis l'interface remplace `run_month.py`. Nous avons
+vérifié qu'il produit exactement les mêmes tables silver et gold que `run_month.py` (même nombre de
+lignes, même contenu, colonnes techniques mises à part).
+
+## 5. Limites connues
 
 - **Rejouer un jour isolé dans le passé** (par exemple le 15 alors que le 30 est déjà chargé) remet
   les tables d'état courant et l'historique dans leur état du 15. Il faut ensuite rejouer les jours
@@ -278,5 +325,7 @@ tables silver et gold sont identiques au premier passage, colonnes techniques mi
 - **Contraintes d'intégrité non déclarées** : les liens entre le fait et les dimensions ne sont
   pas des `FOREIGN KEY` DuckDB. Ils sont vérifiés par les contrôles du chargement silver des
   réservations, qui n'arrêtent pas le pipeline.
-- **Orchestration** : `run_month.py` reste un simple script séquentiel. Le bonus Dagster n'est pas
-  réalisé.
+- **Orchestration** : avec Dagster, le gold est reconstruit à chaque partition alors qu'il ne
+  dépend que de l'état courant du silver. C'est le même fonctionnement que `run_month.py`, simple
+  mais redondant sur un backfill. Et comme un seul run tourne à la fois, un backfill n'est pas
+  parallélisé : c'est la contrepartie d'un entrepôt DuckDB en fichier local.
